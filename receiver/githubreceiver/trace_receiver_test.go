@@ -4,8 +4,12 @@
 package githubreceiver // import "github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver"
 
 import (
+	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -17,6 +21,8 @@ import (
 	"go.opentelemetry.io/collector/consumer"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/receiver/receivertest"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/open-telemetry/opentelemetry-collector-contrib/receiver/githubreceiver/internal/metadata"
 )
@@ -161,4 +167,156 @@ func TestHandleReq_RequiredHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHandleReq_ObsReport(t *testing.T) {
+	jobPayload, err := os.ReadFile(filepath.Join("testdata", "workflow-job-completed.json"))
+	require.NoError(t, err)
+
+	// Number of spans the job fixture produces, used as the expected item count.
+	sink := new(consumertest.TracesSink)
+	r, err := newTracesReceiver(receivertest.NewNopSettings(metadata.Type), createDefaultConfig().(*Config), sink)
+	require.NoError(t, err)
+	jobReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost/events", bytes.NewReader(jobPayload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-GitHub-Event", "workflow_job")
+		return req
+	}
+	r.handleReq(httptest.NewRecorder(), jobReq())
+	jobSpans := int64(sink.SpanCount())
+	require.Positive(t, jobSpans)
+
+	tests := []struct {
+		name        string
+		secret      string
+		consumer    consumer.Traces
+		req         func() *http.Request
+		wantStatus  int
+		wantErr     bool
+		wantAccept  int64
+		wantRefused int64
+	}{
+		{
+			name:       "accepted",
+			consumer:   consumertest.NewNop(),
+			req:        jobReq,
+			wantStatus: http.StatusOK,
+			wantAccept: jobSpans,
+		},
+		{
+			name:     "invalid_signature",
+			secret:   "secret",
+			consumer: consumertest.NewNop(),
+			req: func() *http.Request {
+				req := jobReq()
+				req.Header.Set("X-Hub-Signature-256", "sha256=deadbeef")
+				return req
+			},
+			wantStatus: http.StatusBadRequest,
+			wantErr:    true,
+		},
+		{
+			name:     "unsupported_event",
+			consumer: consumertest.NewNop(),
+			req: func() *http.Request {
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/events", strings.NewReader(`{}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-GitHub-Event", "push")
+				return req
+			},
+			wantStatus: http.StatusBadRequest,
+			wantErr:    true,
+		},
+		{
+			name:        "consumer_error",
+			consumer:    consumertest.NewErr(errors.New("downstream unavailable")),
+			req:         jobReq,
+			wantStatus:  http.StatusInternalServerError,
+			wantErr:     true,
+			wantRefused: jobSpans,
+		},
+		{
+			// A completed job with an unnamed repository cannot be turned into spans.
+			name:     "event_handling_error",
+			consumer: consumertest.NewNop(),
+			req: func() *http.Request {
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/events",
+					strings.NewReader(`{"action":"completed","workflow_job":{"status":"completed"},"repository":{}}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-GitHub-Event", "workflow_job")
+				return req
+			},
+			wantStatus: http.StatusBadRequest,
+			wantErr:    true,
+		},
+		{
+			// Not an error: nothing is produced for a ping.
+			name:     "ping",
+			consumer: consumertest.NewNop(),
+			req: func() *http.Request {
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/events", strings.NewReader(`{}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-GitHub-Event", "ping")
+				return req
+			},
+			wantStatus: http.StatusOK,
+		},
+		{
+			// Not an error: jobs that have not completed are skipped.
+			name:     "job_not_completed",
+			consumer: consumertest.NewNop(),
+			req: func() *http.Request {
+				req := httptest.NewRequest(http.MethodPost, "http://localhost/events",
+					strings.NewReader(`{"action":"in_progress","workflow_job":{"status":"in_progress"}}`))
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-GitHub-Event", "workflow_job")
+				return req
+			},
+			wantStatus: http.StatusNoContent,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tel := componenttest.NewTelemetry()
+			defer func() { require.NoError(t, tel.Shutdown(t.Context())) }()
+
+			cfg := createDefaultConfig().(*Config)
+			cfg.WebHook.Secret = configopaque.String(tt.secret)
+			set := receivertest.NewNopSettings(metadata.Type)
+			set.TelemetrySettings = tel.NewTelemetrySettings()
+			r, err := newTracesReceiver(set, cfg, tt.consumer)
+			require.NoError(t, err)
+
+			w := httptest.NewRecorder()
+			r.handleReq(w, tt.req())
+			require.Equal(t, tt.wantStatus, w.Result().StatusCode)
+
+			// Every request must end the receive operation exactly once.
+			ended := tel.SpanRecorder.Ended()
+			require.Len(t, ended, 1, "receive operation was not ended")
+			if tt.wantErr {
+				require.Equal(t, codes.Error, ended[0].Status().Code)
+			} else {
+				require.NotEqual(t, codes.Error, ended[0].Status().Code)
+			}
+
+			require.Equal(t, tt.wantAccept, sumValue(t, tel, "otelcol_receiver_accepted_spans"))
+			require.Equal(t, tt.wantRefused, sumValue(t, tel, "otelcol_receiver_refused_spans"))
+		})
+	}
+}
+
+func sumValue(t *testing.T, tel *componenttest.Telemetry, name string) int64 {
+	t.Helper()
+	m, err := tel.GetMetric(name)
+	require.NoError(t, err)
+	sum, ok := m.Data.(metricdata.Sum[int64])
+	require.True(t, ok)
+	var total int64
+	for _, dp := range sum.DataPoints {
+		total += dp.Value
+	}
+	return total
 }

@@ -21,7 +21,11 @@ import (
 	"go.uber.org/zap"
 )
 
-var errMissingEndpoint = errors.New("missing a receiver endpoint")
+var (
+	errMissingEndpoint        = errors.New("missing a receiver endpoint")
+	errRequiredHeaderMismatch = errors.New("required header check failed")
+	errUnsupportedEvent       = errors.New("event type not supported")
+)
 
 const healthyResponse = `{"text": "GitHub receiver webhook is healthy"}`
 
@@ -133,9 +137,20 @@ func (gtr *githubTracesReceiver) Shutdown(_ context.Context) error {
 func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Request) {
 	ctx := gtr.obsrecv.StartTracesOp(req.Context())
 
+	// End the receive operation on every return path, so rejected and failed
+	// deliveries are recorded as well as accepted ones.
+	var (
+		spanCount int
+		err       error
+	)
+	defer func() {
+		gtr.obsrecv.EndTracesOp(ctx, "protobuf", spanCount, err)
+	}()
+
 	for k, v := range gtr.cfg.WebHook.RequiredHeaders {
 		if !v.Equal(req.Header.Get(k)) {
 			gtr.logger.Sugar().Debugf("required header check failed", zap.String("header", k))
+			err = errRequiredHeaderMismatch
 			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
@@ -178,11 +193,19 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 		return
 	default:
 		gtr.logger.Sugar().Debugf("event type not supported", zap.String("event_type", eventType))
+		err = fmt.Errorf("%w: %q", errUnsupportedEvent, eventType)
 		http.Error(w, "event type not supported", http.StatusBadRequest)
 		return
 	}
 
-	if td.SpanCount() > 0 {
+	if err != nil {
+		gtr.logger.Sugar().Debugf("failed to handle event", zap.Error(err))
+		http.Error(w, "failed to handle event", http.StatusBadRequest)
+		return
+	}
+
+	spanCount = td.SpanCount()
+	if spanCount > 0 {
 		err = gtr.traceConsumer.ConsumeTraces(ctx, td)
 		if err != nil {
 			http.Error(w, "failed to consume traces", http.StatusInternalServerError)
@@ -190,8 +213,6 @@ func (gtr *githubTracesReceiver) handleReq(w http.ResponseWriter, req *http.Requ
 		}
 		w.WriteHeader(http.StatusOK)
 	}
-
-	gtr.obsrecv.EndTracesOp(ctx, "protobuf", td.SpanCount(), err)
 }
 
 // Simple healthcheck endpoint.
