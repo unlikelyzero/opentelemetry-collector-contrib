@@ -36,7 +36,7 @@ resourceSpans:
             stringValue: CR_kwDOOjaRi88AAAAJrFr5Eg
         - key: cicd.pipeline.name
           value:
-            stringValue: build
+            stringValue: skip-me
         - key: cicd.pipeline.task.run.sender.login
           value:
             stringValue: username

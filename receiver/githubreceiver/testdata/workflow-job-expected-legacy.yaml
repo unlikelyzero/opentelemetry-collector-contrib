@@ -44,7 +44,7 @@ resourceSpans:
                 - stringValue: ubuntu-latest
         - key: cicd.pipeline.name
           value:
-            stringValue: test (1.23)
+            stringValue: build-and-test
         - key: cicd.pipeline.task.run.sender.login
           value:
             stringValue: renovate[bot]
